@@ -1,0 +1,22 @@
+{
+  "control_channel": 11,
+  "cue_channel": 12,
+  "velocity": 1,
+  "notes": {
+    "song_1": 30,
+    "song_2": 31,
+    "song_3": 32,
+    "song_4": 33,
+    "pad": 34,
+    "song_5": 35,
+    "song_6": 36,
+    "song_7": 37,
+    "song_8": 38,
+    "countdown": 29,
+    "prev_playhead": 42,
+    "solo_click_pad": 43,
+    "next_playhead": 44,
+    "play": 45,
+    "stop": 46
+  }
+}

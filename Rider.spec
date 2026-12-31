@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for Rider.app — self-contained macOS bundle
+import json
 import os
 from pathlib import Path
 
@@ -8,6 +9,15 @@ src_dir = project_dir / 'src'
 build_venv = project_dir / '.venv_build'
 site_packages = build_venv / 'lib' / 'python3.12' / 'site-packages'
 
+# ── Config shipped with the app ───────────────────────────────────────────────
+# Never bundle config/settings.json (it holds the builder's Planning Center login) or anyone's saved
+# folder choices. Only the shared stem names go out; each user enters their own login in Settings.
+clean_config = Path(workpath) / 'clean_config'
+clean_config.mkdir(parents=True, exist_ok=True)
+_saved = json.loads((project_dir / 'config' / 'preferences.json').read_text())
+(clean_config / 'preferences.json').write_text(
+    json.dumps({'stem_type_overrides': _saved.get('stem_type_overrides', {})}, indent=2))
+
 # ── Data files bundled into the app ──────────────────────────────────────────
 datas = [
     # CustomTkinter UI assets (themes, images, fonts)
@@ -15,8 +25,9 @@ datas = [
     # App assets
     (str(project_dir / 'img'), 'img'),
     (str(project_dir / 'font'), 'font'),
-    (str(project_dir / 'config'), 'config'),
+    (str(clean_config / 'preferences.json'), 'config'),
     (str(project_dir / 'template'), 'template'),
+    (str(project_dir / 'src' / 'projectfeb' / 'data'), 'projectfeb/data'),
 ]
 
 # ── Hidden imports that PyInstaller misses via static analysis ────────────────
@@ -98,12 +109,12 @@ app = BUNDLE(
     name='Rider.app',
     icon=str(project_dir / 'img' / 'icon.icns'),
     bundle_identifier='com.projectfeb.rider',
-    version='2.0.0',
+    version='2.2.3',
     info_plist={
         'CFBundleName': 'Rider',
         'CFBundleDisplayName': 'Rider',
-        'CFBundleShortVersionString': '2.0.0',
-        'CFBundleVersion': '2.0.0',
+        'CFBundleShortVersionString': '2.2.3',
+        'CFBundleVersion': '2.2.3',
         'NSHighResolutionCapable': True,
         'NSRequiresAquaSystemAppearance': False,
         'LSMinimumSystemVersion': '12.0',

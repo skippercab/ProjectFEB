@@ -1,13 +1,31 @@
 """Planning Center Online API service."""
 
+import re
 import requests
 import traceback
 from typing import Dict, List, Optional, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from loguru import logger
 
 from ..core.config import PlanningCenterConfig
+
+# Plan items that are a speaking moment even when nobody gave them a length.
+SPEAKING_WORDS = re.compile(
+    r"\b(message|sermon|teaching|speaker|speaking|talk|devotional|welcome|greeting|pastoral|host|announcements?|"
+    r"pray|prayer|communion|offering|giving|testimon(y|ies)|scripture|reading|baptisms?|dedications?|interview|"
+    r"panel|ministry time|altar call|bumper|video|close out|closing|blessing|dismissal)\b", re.IGNORECASE)
+# Items that belong to the music or to the team, whatever their length.
+NOT_A_BREAK = re.compile(r"^\W*(note|rehearsal)\b|\b(tag|reprise)\W*$", re.IGNORECASE)
+
+
+def is_break(item: Dict[str, Any]) -> bool:
+    """Whether the band stops for this plan item, so the song before it needs a playbehind loop."""
+    title = item.get('title') or ''
+    if item.get('item_type') in ('song', 'header') or NOT_A_BREAK.search(title):
+        return False
+    return bool(item.get('length') or SPEAKING_WORDS.search(title))
+
 
 @dataclass
 class PCOArrangement:
@@ -16,6 +34,7 @@ class PCOArrangement:
     sequence: List[str]
     bpm: int
     meter: str
+    length: Optional[int] = None  # seconds
 
 @dataclass
 class PCOSong:
@@ -28,6 +47,8 @@ class PCOSong:
     key_name: Optional[str] = None
     item_id: Optional[str] = None
     arrangement: Optional[PCOArrangement] = None
+    after_break: bool = False  # something other than a song sits between this and the previous song
+    break_items: List[str] = field(default_factory=list)  # what that is, in plan order
 
     def __post_init__(self):
         if self.themes is None:
@@ -55,6 +76,21 @@ class PCOServiceType:
     id: str
     name: str
     folder_id: str
+
+def describe_sections(songs: List[PCOSong]) -> List[str]:
+    """The worship sections of a plan and what sits between them, one line each."""
+    sections: List[List[PCOSong]] = []
+    for song in songs:
+        if not sections or song.after_break:
+            sections.append([])
+        sections[-1].append(song)
+    lines = [f"Sections: {' + '.join(str(len(s)) for s in sections)} songs"] if sections else []
+    for index, section in enumerate(sections):
+        lines.append(f"  {index + 1}. {', '.join(song.title for song in section)}")
+        following = sections[index + 1][0].break_items if index + 1 < len(sections) else None
+        lines.append(f"     Loop, then: {', '.join(following)}" if following else "     Loop")
+    return lines
+
 
 class PlanningCenterService:
     """Service for interacting with Planning Center Online API."""
@@ -415,8 +451,9 @@ class PlanningCenterService:
 
     def _get_songs_from_plan(self, plan_id: str, service_type_id: Optional[str] = None) -> List[PCOSong]:
         """Get songs from a service plan, preserving order, key information, and arrangement sequence."""
-        url = f"{self.base_url}/services/v2/plans/{plan_id}/items"
+        url = f"{self.base_url}/services/v2/plans/{plan_id}/items?per_page=100"  # default is 25
         songs = []
+        break_items: List[str] = []
 
         try:
             response = self.session.get(url)
@@ -429,6 +466,8 @@ class PlanningCenterService:
 
                 # Only process song items
                 if attributes.get('item_type') != 'song':
+                    if songs and is_break(attributes):
+                        break_items.append((attributes.get('title') or 'Untitled item').strip())
                     continue
 
                 # Get song details
@@ -439,6 +478,8 @@ class PlanningCenterService:
                         # Capture the key_name from the item (not the song details)
                         song.key_name = attributes.get('key_name')
                         song.item_id = item['id']
+                        song.after_break, song.break_items = bool(break_items), break_items
+                        break_items = []
                         
                         # Fetch arrangement if service_type_id is available
                         if service_type_id:
@@ -490,7 +531,8 @@ class PlanningCenterService:
                 id=data.get('data', {}).get('id', ''),
                 sequence=attributes.get('sequence', []),
                 bpm=attributes.get('bpm', 120),
-                meter=attributes.get('meter', '4/4')
+                meter=attributes.get('meter', '4/4'),
+                length=attributes.get('length'),
             )
             return arrangement
 

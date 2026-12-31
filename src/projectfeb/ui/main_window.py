@@ -19,6 +19,7 @@ from PIL import Image, ImageTk
 
 from ..core.config import Config, default_output_buses
 from ..services.pco_service import (
+    describe_sections,
     PlanningCenterService, PCOServicePlan, PCOFolder, PCOServiceType
 )
 from ..services.multitracks_service import MultitracksService, StemMatch, AudioStem
@@ -1105,6 +1106,8 @@ class ProjectFEBApp:
         results.append(f"Service: {self.selected_plan.title}")
         results.append(f"Date: {self.selected_plan.date.strftime('%Y-%m-%d')}")
         results.append("")
+        results.extend(describe_sections(self.selected_plan.songs))
+        results.append("")
 
         total_songs = len(self.selected_plan.songs)
         matched_songs = len(self.stem_matches)
@@ -1201,10 +1204,10 @@ class ProjectFEBApp:
         def on_success(output_path: Optional[Path]) -> None:
             self.ableton_service.status_reporter = None
             if output_path:
-                messagebox.showinfo(
-                    "Success",
-                    f"Setlist generated successfully!\n\nSaved to: {output_path}"
-                )
+                message = f"Setlist generated successfully!\n\nSaved to: {output_path}"
+                if self.ableton_service.finish_notes:
+                    message += "\n\nTo check:\n" + "\n".join(f"• {note}" for note in self.ableton_service.finish_notes)
+                messagebox.showinfo("Success", message)
             else:
                 messagebox.showerror("Error", "Failed to generate setlist.")
 

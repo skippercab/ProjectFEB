@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 from typing import Dict, Any, Optional
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from loguru import logger
 
 
@@ -86,11 +86,25 @@ class MultitracksConfig:
         if self.supported_formats is None:
             self.supported_formats = ['wav', 'aif', 'aiff', 'flac']
 
+STARTER_FILES = (
+    "~/Library/CloudStorage/OneDrive-SeacoastChurch/Campuses/Summers Corner/Worship/"
+    "Ableton Starter Files (Template, Pads, Guide Cues)"
+)
+
+
 @dataclass
 class AbletonConfig:
     """Ableton Live configuration."""
     template_path: str = ""
     output_folder: str = ""
+    countdown_folder: str = f"{STARTER_FILES}/Countdown Audio"
+    pads_folder: str = f"{STARTER_FILES}/PAD LOOPS/Warm Pads"
+    guide_words_folder: str = f"{STARTER_FILES}/GUIDES/Song Sections"
+    finish_sets: bool = True
+    # Level (LUFS) for each kind of stem, whatever its bus is called, so songs match without riding faders.
+    loudness_targets: dict[str, float] = field(default_factory=lambda: {
+        'perc': -26.5, 'strings': -21.7, 'keys': -23.5, 'vocals': -21.5, 'guide': -18.7,
+    })
     version: str = "11.0_11300"  # Ableton 11.3.x
     output_buses: list[dict[str, Any]] = None
     enable_sub_master: bool = True
