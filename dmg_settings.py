@@ -1,7 +1,7 @@
 # dmgbuild settings for Rider.app installer
 # Run with:
 #   source .venv_build/bin/activate
-#   dmgbuild -s dmg_settings.py "Rider" dist/Rider-2.0.0.dmg
+#   dmgbuild -s dmg_settings.py "Rider" dist/Rider-2.2.3.dmg
 
 import os
 

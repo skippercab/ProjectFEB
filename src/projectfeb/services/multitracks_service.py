@@ -20,6 +20,8 @@ class AudioStem:
     stem_type: str  # vocals, drums, bass, guitar, keys, etc.
     song_title: str
     confidence: float = 0.0
+    folder: str = ''   # song folder it came from
+    version: str = ''  # "Live" in "I Speak Jesus (Eb) [74] - Live"
 
 @dataclass
 class StemMatch:
@@ -42,7 +44,7 @@ class MultitracksService:
     # Common stem types and their variations - organized by Ableton template groups
     STEM_TYPES = {
         # Perc group - percussion based tracks
-        'perc': ['drums', 'drum', 'kit', 'percussion', 'perc', 'alt_drums', 'toms', 'fx', 'loop', 'live'],
+        'perc': ['drums', 'drum', 'kit', 'percussion', 'perc', 'alt_drums', 'toms', 'fx', 'loop'],
         
         # Bass group - low frequency instruments
         'bass': ['bass', 'electric_bass', 'upright_bass', 'moog', 'sub_bass', 'synth_bass', 'bbass', 'keybass'],
@@ -64,6 +66,8 @@ class MultitracksService:
         # Guide group - metronome/guide tracks (channel 3 in template)
         'guide': ['guide', 'metronome', 'click', 'click_track', 'cue', 'reference']
     }
+
+    STEM_ABBREVIATIONS = {'ky': 'keys', 'arp': 'keys', 'vx': 'vocals', 'lv': 'vocals'}
 
     def __init__(self, config: MultitracksConfig):
         """Initialize the Multitracks service.
@@ -156,11 +160,7 @@ class MultitracksService:
             # Process selected folders
             for song_folder in folders_to_process:
                 # Extract clean song title from folder name
-                clean_title = self._extract_song_title_from_folder(song_folder.name)
-
-                # Find stems in this song folder
-                song_stems = self._find_stems_in_song_folder(song_folder, clean_title, extensions)
-                stems.extend(song_stems)
+                stems.extend(self._stems_from_song_folder(song_folder, song_folder.name, extensions))
 
             # Process zip-only songs that do not already have an expanded folder
             for zip_file in zip_files:
@@ -171,9 +171,7 @@ class MultitracksService:
                 if extracted_song_folder is None:
                     continue
 
-                clean_title = self._extract_song_title_from_folder(extracted_song_folder.name)
-                song_stems = self._find_stems_in_song_folder(extracted_song_folder, clean_title, extensions)
-                stems.extend(song_stems)
+                stems.extend(self._stems_from_song_folder(extracted_song_folder, extracted_song_folder.name, extensions))
 
             logger.info(f"Discovered {len(stems)} audio stem files across {len(folders_to_process)} song folders")
             if duplicates:
@@ -183,6 +181,15 @@ class MultitracksService:
         except Exception as e:
             logger.error(f"Failed to discover stems: {e}")
             return []
+
+    def _stems_from_song_folder(self, song_folder: Path, name: str, extensions: List[str]) -> List[AudioStem]:
+        """Find a song folder's stems, keeping a version named after the key and tempo apart from the title."""
+        named = re.match(r'^(.*[)\]])\s+[-–—]\s+([^()\[\]]+)$', name)
+        name, version = (named.group(1), named.group(2).strip()) if named else (name, '')
+        stems = self._find_stems_in_song_folder(song_folder, self._extract_song_title_from_folder(name), extensions)
+        for stem in stems:
+            stem.folder, stem.version = str(song_folder), version
+        return stems
 
     def _resolve_duplicate(self, duplicate_dict: Dict) -> Optional[Path]:
         """Resolve duplicate by preferring folder over .zip file.
@@ -316,6 +323,12 @@ class MultitracksService:
         if override_match:
             return override_match
 
+        # MultiTracks abbreviations ("KY LEAD", "VX HARM", "LV FX", "ARP") only count as whole words.
+        words = normalized_text.split()
+        for word in words[:1] + words[-1:]:
+            if word in self.STEM_ABBREVIATIONS:
+                return self.STEM_ABBREVIATIONS[word]
+
         # Keyboard compound names should beat the generic "electric" guitar hint.
         for keys_phrase in (
             'electric piano',
@@ -447,6 +460,8 @@ class MultitracksService:
                 continue
 
             stem_variants = self._song_title_match_variants(stem.song_title)
+            if stem.version:
+                stem_variants += self._song_title_match_variants(f"{stem.song_title} {stem.version}")
             confidence = max(
                 fuzz.ratio(requested_variant, stem_variant)
                 for requested_variant in requested_variants
@@ -460,8 +475,13 @@ class MultitracksService:
             logger.debug(f"No stems found for song: {song_title}")
             return None
 
-        # Return ALL matching stems (not just one per type)
-        matched_stems = candidate_stems
+        # Return ALL matching stems (not just one per type), but only from one folder: two versions of a
+        # song must never be mixed. The closest title wins, then the folder without a version name.
+        folders = {stem.folder: (-stem.confidence, bool(stem.version), stem.folder) for stem in candidate_stems}
+        chosen = min(folders, key=folders.get)
+        if len(folders) > 1:
+            logger.warning(f"Several folders match '{song_title}'; using {chosen}. Others: {sorted(set(folders) - {chosen})}")
+        matched_stems = [stem for stem in candidate_stems if stem.folder == chosen]
 
         # Calculate overall match confidence
         avg_confidence = sum(stem.confidence for stem in matched_stems) / len(matched_stems)
@@ -639,7 +659,7 @@ class MultitracksService:
 
         try:
             for file_path in folder.iterdir():
-                if not file_path.is_file() or file_path.suffix.lower() not in extensions:
+                if file_path.name.startswith('._') or not file_path.is_file() or file_path.suffix.lower() not in extensions:
                     continue
 
                 # Skip .asd files (Ableton analysis files)
@@ -658,9 +678,14 @@ class MultitracksService:
     def _parse_stem_file_by_location(self, file_path: Path, song_title: str, location_type: str) -> Optional[AudioStem]:
         """Parse a stem file based on its location and naming convention."""
         filename = file_path.stem.lower()
+        # "Guide - Song Title (Db) [82] - Live": only the part before the title names the stem.
+        named = re.match(r'^(.+?) - .*[\[(]\d{2,3}(?:\.\d+)?[\])]', filename)
 
         # Different parsing logic based on location
-        if location_type == "multitracks":
+        if named and self._detect_stem_type(named.group(1)) != 'unknown':
+            stem_type = self._detect_stem_type(named.group(1))
+
+        elif location_type == "multitracks":
             # MultiTracks: "Drums.wav", "Alto.wav", etc.
             stem_type = self._detect_stem_type(filename)
             if not stem_type:
@@ -674,7 +699,13 @@ class MultitracksService:
 
         elif location_type == "direct":
             # Direct files: "AG - Song Title.wav" or "Song Title - DRUMS.wav"
-            stem_type = self._parse_direct_stem_filename(filename, song_title)
+            # In "Baritone - <folder name>.wav" only the first part names the stem; words in the title
+            # ("magnified" holds "ag") or a version like "Live" must not decide its group.
+            suffix = f" - {file_path.parent.name.lower()}"
+            if filename.endswith(suffix):
+                stem_type = self._detect_stem_type(filename[:-len(suffix)])
+            else:
+                stem_type = self._parse_direct_stem_filename(filename, song_title)
             if not stem_type:
                 return None
 

@@ -89,7 +89,11 @@ def main():
         raise
 
     # Set up logging
-    setup_logging()
+    if sys.platform == "darwin":
+        log_file = Path.home() / "Library" / "Logs" / "Rider" / "rider.log"
+    else:
+        log_file = Path.home() / ".rider" / "logs" / "rider.log"
+    setup_logging(log_file=log_file)
 
     # Load configuration
     config = Config()

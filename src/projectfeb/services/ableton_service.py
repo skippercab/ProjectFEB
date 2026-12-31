@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import os
 import copy
+import math
 import zlib
 import re
 from itertools import combinations
@@ -29,7 +30,10 @@ from ..core.config import AbletonConfig, default_output_buses
 from ._audio_clip_template import create_audio_clip_template
 from ._blank_audio_track import create_blank_audio_track_template
 from ._blank_return_track import create_blank_return_track_template
+from .cue_support import find_countdown_file, load_midi_cue_map
+from .guide_cues import GuideCueReader, session_sections
 from .multitracks_service import AudioStem, StemMatch
+from .set_finisher import SetFinisher
 
 @dataclass
 class AbletonTrack:
@@ -56,6 +60,7 @@ class AbletonService:
     GUIDE_SECTION_MIN_DURATION_SECONDS = 2.0
     GUIDE_SECTION_MIN_SUBSEGMENTS = 2
     TEMPLATE_ARRANGEMENT_INTRO_BEATS = 20
+    COUNTDOWN_BUFFER_MINUTES = 10
     GUIDE_CUE_MAX_EXTRA_MATCHES = 3
     GUIDE_TRANSCRIPTION_MODEL = 'base.en'
     GUIDE_TRANSCRIPTION_EXACT_MATCH_SCORE = 3
@@ -69,6 +74,12 @@ class AbletonService:
         """Calculate RMS value of audio frames. Replaces deprecated audioop.rms() for Python 3.13+."""
         if not frames or sample_width == 0:
             return 0
+        if sample_width == 3:
+            # 24-bit has no struct code: widen each sample to 32-bit, keeping the 24-bit scale.
+            raw = np.frombuffer(frames[:len(frames) // 3 * 3], np.uint8).reshape(-1, 3)
+            wide = np.zeros((len(raw), 4), np.uint8)
+            wide[:, 1:] = raw
+            return int(np.sqrt(np.mean((wide.view('<i4')[:, 0] / 256.0) ** 2)))
         fmt = {1: 'B', 2: 'h', 4: 'i'}.get(sample_width, 'h')
         sample_count = len(frames) // sample_width
         samples = struct.unpack(f'<{sample_count}{fmt}', frames)
@@ -136,6 +147,16 @@ class AbletonService:
         'vocals': 'Vocals',
     }
     OFF_SEND_LEVEL = 0.0003162277571
+
+    def _get_afinfo_metadata(self, path: Path) -> tuple[int, int, float]:
+        """Read audio metadata with macOS's built-in afinfo, for Macs without ffmpeg."""
+        output = subprocess.run(['/usr/bin/afinfo', str(path)], capture_output=True, text=True, check=True).stdout
+        rate = re.search(r'(\d+) Hz', output)
+        duration = re.search(r'estimated duration: ([\d.]+)', output)
+        if not rate or not duration:
+            raise ValueError(f"Could not read audio details for {path.name}")
+        sample_rate, seconds = int(rate.group(1)), float(duration.group(1))
+        return int(round(seconds * sample_rate)), sample_rate, seconds
 
     @classmethod
     def validate_output_buses(cls, output_buses: Any) -> List[Dict[str, Any]]:
@@ -238,6 +259,8 @@ class AbletonService:
         self.guide_transcription_cache: Dict[str, List[Dict[str, Any]]] = {}
         self.guide_transcription_model = None
         self.guide_transcription_unavailable = False
+        self.guides_already_read: set[int] = set()
+        self.finish_notes: List[str] = []  # what the user still has to check by hand
         self.output_buses = self._load_output_buses()
         self.active_return_buses: List[Dict[str, Any]] = []
         self.return_bus_indexes: Dict[str, int] = {}
@@ -342,9 +365,9 @@ class AbletonService:
         except GenerationCancelledError as e:
             logger.warning(f"Setlist generation cancelled: {e}")
             return None
-        except Exception as e:
-            logger.error(f"Failed to generate setlist: {e}")
-            return None
+        except Exception:
+            logger.exception("Failed to generate setlist")
+            raise
 
     def _load_template(self) -> Optional[ET.ElementTree]:
         """Load and parse the Ableton template file from ZIP or gzip format."""
@@ -490,6 +513,19 @@ class AbletonService:
         self._set_project_title(liveset, service_title)
         logger.info(f"Set project title to: {service_title}")
 
+        # Reserve untouched buffer space at the start of the arrangement for the countdown.
+        self.finish_notes = []
+        self._use_stem_tempos(plan_songs or [], stem_matches)
+        reader, analyses = None, []
+        self.guides_already_read = set()
+        if plan_songs and stem_matches and self.config.finish_sets and als_file_path is not None:
+            reader, analyses = self._read_guides(plan_songs, stem_matches)
+            self.guides_already_read = {index for index, analysis in enumerate(analyses) if analysis is not None}
+
+        buffer_beats = 0.0
+        if plan_songs:
+            buffer_beats = self._apply_countdown_buffer(liveset, self._resolve_song_bpm(plan_songs[0]))
+
         # Replace existing placeholder markers with actual song titles
         self._populate_existing_markers(liveset, stem_matches, plan_songs)
 
@@ -502,6 +538,363 @@ class AbletonService:
             # Add tempo mapping for each song
             self._add_tempo_mapping(liveset, plan_songs)
             self._add_time_signature_mapping(liveset, plan_songs)
+            self._add_countdown(liveset, plan_songs, buffer_beats, als_file_path)
+            self._add_midi_cue_track(liveset, plan_songs)
+            self._apply_midi_mappings(liveset)
+            if reader is not None:
+                self._finish_set(root, liveset, plan_songs, stem_matches, als_file_path, reader, analyses)
+
+        liveset = root.find('LiveSet')      # finishing may have swapped it
+        self._route_loop_coms(liveset)
+        self._set_view(liveset)
+
+    def _route_loop_coms(self, liveset: ET.Element) -> None:
+        """Send LOOP COMS to the port named 'IAC Driver'; the template's 'IAC Driver (Bus 1)' had to be changed by hand."""
+        for track in liveset.findall('Tracks/MidiTrack'):
+            routing = track.find('DeviceChain/MidiOutputRouting')
+            if self._get_track_name(track) == 'LOOP COMS' and routing is not None:
+                for tag, value in (('Target', 'MidiOut/External.Dev:IAC Driver/10'),
+                                   ('UpperDisplayString', 'IAC Driver'), ('LowerDisplayString', 'Ch. 11')):
+                    if routing.find(tag) is not None:
+                        routing.find(tag).set('Value', value)
+
+    def _set_view(self, liveset: ET.Element) -> None:
+        """Open the set ready to read: groups unfolded, compact rows, no automation lines, whole set in view."""
+        def put(elem: ET.Element, path: str, value) -> None:
+            found = elem.find(path)
+            if found is not None:
+                found.set('Value', str(value))
+
+        put(liveset, 'AutomationMode', 'false')
+        put(liveset, 'ViewStates/ArrangerReturns', 0)
+        for track in liveset.findall('Tracks/*'):
+            if track.tag == 'ReturnTrack':
+                continue
+            put(track, 'TrackUnfolded', 'true')
+            height = 51 if track.tag == 'GroupTrack' else 34 if self._get_track_name(track) == 'PAD TRACK' else 17
+            for lane in track.findall('DeviceChain/AutomationLanes/AutomationLanes/AutomationLane'):
+                put(lane, 'LaneHeight', height)
+
+        ends = [float(clip.find('CurrentEnd').get('Value')) for tag in ('AudioClip', 'MidiClip')
+                for clip in liveset.iter(tag) if clip.find('CurrentEnd') is not None]
+        width, height = 1142, 554
+        put(liveset, 'SequencerNavigator/BeatTimeHelper/CurrentZoom', max(ends, default=1000) * 1.02 / width)  # beats per pixel
+        for path, x, y in (('ScrollerPos', 0, 0), ('ClientSize', width, height)):
+            navigator = liveset.find(f'SequencerNavigator/{path}')
+            if navigator is not None:
+                navigator.set('X', str(x))
+                navigator.set('Y', str(y))
+        put(liveset, 'TimeSelection/AnchorTime', 0)
+        put(liveset, 'TimeSelection/OtherTime', 0)
+        put(liveset, 'Transport/CurrentTime', 0)
+
+    def _use_stem_tempos(self, plan_songs: List, stem_matches: Dict[str, StemMatch]) -> None:
+        """Run each song at the tempo its stems were recorded at ("... (Db) [102]"), not Planning Center's."""
+        for song in plan_songs:
+            match = stem_matches.get(song.title)
+            names = [Path(stem.folder).name if stem.folder else stem.path.parent.name for stem in match.stems[:1]] if match else []
+            found = re.search(r'[\[(](\d{2,3}(?:\.\d+)?)[\])]', names[0]) if names else None
+            if found is None or not 40 <= float(found.group(1)) <= 220:
+                continue
+            tempo = float(found.group(1))
+            self.song_bpm_cache[self._song_prompt_cache_key(song)] = tempo
+            planned = float(getattr(song.arrangement, 'bpm', 0) or 0) if song.arrangement else 0.0
+            if planned and abs(planned - tempo) > 0.05:
+                self.finish_notes.append(f"{song.title}: Planning Center says {planned:g} BPM, but the stems are "
+                                         f"{tempo:g} BPM. Rider used {tempo:g}.")
+
+    def _read_guides(self, plan_songs: List, stem_matches: Dict[str, StemMatch]):
+        """Read every guide's section cues, correcting song meters the guide proves wrong."""
+        folder = Path(self.config.guide_words_folder).expanduser() if self.config.guide_words_folder else None
+        reader = GuideCueReader(folder)
+
+        def transcribe(samples) -> str:
+            model = self._get_guide_transcription_model()
+            if model is None:
+                return ''
+            segments, _ = model.transcribe(
+                samples, language='en', beam_size=1, condition_on_previous_text=False,
+                initial_prompt='Intro. Verse 1. Pre chorus. Chorus. Turnaround. Bridge. Tag. Outro. Ending.',
+            )
+            return ' '.join(segment.text.strip() for segment in segments)
+
+        analyses = []
+        for song in plan_songs:
+            self._report_status(f"Reading guide cues: {song.title}")
+            match = stem_matches.get(song.title)
+            guide = self._select_primary_guide_wav(match.stems) if match is not None else None
+            analysis = None
+            if guide is not None:
+                try:
+                    folder = Path(guide.folder) if getattr(guide, 'folder', '') else guide.path.parent
+                    analysis = reader.analyze(guide.path, self._resolve_song_bpm(song), transcribe,
+                                              session_sections(folder), '6/8' if song.arrangement is not None
+                                              and self._is_six_eight_meter(song.arrangement.meter) else '4/4')
+                except (OSError, ValueError) as exc:
+                    logger.warning(f"Could not read guide '{guide.filename}': {exc}")
+            analyses.append(analysis)
+            if analysis is not None and analysis.detected_meter and song.arrangement is not None:
+                is_six_eight = self._is_six_eight_meter(song.arrangement.meter)
+                if is_six_eight != (analysis.detected_meter == '6/8'):
+                    self.finish_notes.append(
+                        f"{song.title}: Planning Center says {song.arrangement.meter or 'no meter'}, but the guide "
+                        f"counts {analysis.detected_meter}. Rider used {analysis.detected_meter}."
+                    )
+                    song.arrangement.meter = analysis.detected_meter
+        return reader, analyses
+
+    def _finish_set(self, root, liveset, plan_songs, stem_matches, als_file_path, reader, analyses) -> None:
+        """Arrange the set for the weekend; on any failure keep Rider's plain layout."""
+        self._report_status("Building transitions, loops, pads and levels...")
+        finished = copy.deepcopy(liveset)
+        try:
+            finisher = SetFinisher(self, finished, plan_songs, stem_matches, als_file_path, reader, analyses)
+            self.finish_notes += finisher.run()
+        except Exception:
+            logger.exception("Could not finish the set; keeping the plain layout")
+            self.finish_notes += ["Rider could not build the transitions, loops, pads and levels for this set. "
+                                 "You have the plain layout; the log has the details."]
+            return
+        position = list(root).index(liveset)
+        root.remove(liveset)
+        root.insert(position, finished)
+        for note in self.finish_notes:
+            logger.info(f"To check: {note}")
+
+    def _set_note_mapping(self, elem: ET.Element, channel: int, note: int) -> None:
+        """Point an Ableton MIDI-map element at a note on a 1-based channel."""
+        for tag, value in (
+            ('IsNote', 'true'),
+            ('Channel', str(channel - 1)),
+            ('NoteOrController', str(note)),
+        ):
+            child = elem.find(tag)
+            if child is not None:
+                child.set('Value', value)
+
+    def _apply_midi_mappings(self, liveset: ET.Element) -> None:
+        """Replace the template's CC mappings with the note map from midi_map.json."""
+        cue_map = load_midi_cue_map(self.template_path.parent / 'midi_map.json' if self.template_path else None)
+        notes = cue_map['notes']
+        channel = cue_map['control_channel']
+
+        locators_list = liveset.find('Locators/Locators')
+        if locators_list is not None:
+            prototype = next(
+                (m for m in (l.find('Mapping') for l in locators_list.findall('Locator')) if m is not None),
+                None,
+            )
+            prototype = copy.deepcopy(prototype) if prototype is not None else None
+            for locator in locators_list.findall('Locator'):
+                name = (locator.find('Name').get('Value', '') if locator.find('Name') is not None else '').strip()
+                song_match = re.match(r'(\d+)\)', name)
+                if song_match:
+                    key = f'song_{song_match.group(1)}'
+                elif name.upper() == 'PAD':
+                    key = 'pad'
+                elif name.lower() == 'countdown':
+                    key = 'countdown'
+                else:
+                    key = None
+
+                mapping = locator.find('Mapping')
+                if key is None or key not in notes:
+                    if mapping is not None:
+                        locator.remove(mapping)
+                    continue
+                if mapping is None:
+                    if prototype is None:
+                        continue
+                    mapping = copy.deepcopy(prototype)
+                    insert_at = list(locator).index(locator.find('Annotation')) + 1 if locator.find('Annotation') is not None else len(locator)
+                    locator.insert(insert_at, mapping)
+                mapping.find('PersistentKeyString').set('Value', '')
+                self._set_note_mapping(mapping, channel, notes[key])
+
+        for tag, key in (
+            ('Locators/NextLocatorMapping', 'next_playhead'),
+            ('Locators/PreviousLocatorMapping', 'prev_playhead'),
+            ('Transport/StartKeyMidi', 'play'),
+            ('Transport/StopKeyMidi', 'stop'),
+        ):
+            elem = liveset.find(tag)
+            if elem is not None and key in notes:
+                self._set_note_mapping(elem, channel, notes[key])
+
+        tracks = liveset.find('Tracks')
+        if tracks is not None and 'solo_click_pad' in notes:
+            for track in tracks:
+                if track.tag in ('MidiTrack', 'GroupTrack') and self._get_track_name(track) in ('MIDI CLICK', 'PADS'):
+                    head = track.find('.//Mixer/HeadKeyMidi')
+                    if head is not None:
+                        self._set_note_mapping(head, channel, notes['solo_click_pad'])
+        logger.info(f"Applied MIDI note mappings on channel {channel}")
+
+    def _apply_countdown_buffer(self, liveset: ET.Element, first_song_bpm: float) -> float:
+        """Shift all template arrangement content later by COUNTDOWN_BUFFER_MINUTES at the first song's tempo.
+
+        The tempo before the first marker equals the first song's BPM, so the gap is real time.
+        Rounded up to a multiple of 12 beats so both 4/4 and 6/8 bars stay aligned.
+        """
+        bpm = first_song_bpm if first_song_bpm and first_song_bpm > 0 else 120.0
+        offset = float(math.ceil(self.COUNTDOWN_BUFFER_MINUTES * bpm / 12.0) * 12)
+
+        def shifted(value: str) -> str:
+            return self._format_beat_value(float(value) + offset)
+
+        locators = liveset.find('Locators/Locators')
+        if locators is not None:
+            for time_elem in locators.findall('Locator/Time'):
+                time_elem.set('Value', shifted(time_elem.get('Value', '0')))
+
+        tracks = liveset.find('Tracks')
+        if tracks is not None:
+            for track in tracks:
+                for arranger in track.iter('ArrangerAutomation'):
+                    events = arranger.find('Events')
+                    if events is None:
+                        continue
+                    for clip in events:
+                        if clip.tag not in ('MidiClip', 'AudioClip'):
+                            continue
+                        clip.set('Time', shifted(clip.get('Time', '0')))
+                        for tag in ('CurrentStart', 'CurrentEnd'):
+                            elem = clip.find(tag)
+                            if elem is not None:
+                                elem.set('Value', shifted(elem.get('Value', '0')))
+                for envelope_events in track.iterfind('.//AutomationEnvelope/Automation/Events'):
+                    for event in envelope_events:
+                        if float(event.get('Time', '0')) >= 0:
+                            event.set('Time', shifted(event.get('Time', '0')))
+
+        loop_start = liveset.find('Transport/LoopStart')
+        if loop_start is not None:
+            loop_start.set('Value', shifted(loop_start.get('Value', '0')))
+
+        logger.info(f"Reserved {offset:g} beats ({self.COUNTDOWN_BUFFER_MINUTES} min at {bpm:g} BPM) for the countdown")
+        return offset
+
+    def _add_locator(self, liveset: ET.Element, name: str, beat: float) -> None:
+        locators_list = liveset.find('Locators/Locators')
+        if locators_list is None:
+            return
+        ids = [int(l.get('Id', '0')) for l in locators_list.findall('Locator') if l.get('Id', '0').isdigit()]
+        locator = ET.SubElement(locators_list, 'Locator')
+        locator.set('Id', str(max(ids, default=-1) + 1))
+        ET.SubElement(locator, 'LomId').set('Value', '0')
+        ET.SubElement(locator, 'Time').set('Value', self._format_beat_value(beat))
+        ET.SubElement(locator, 'Name').set('Value', name)
+        ET.SubElement(locator, 'Annotation').set('Value', '')
+
+    def _add_countdown(
+        self,
+        liveset: ET.Element,
+        plan_songs: List,
+        buffer_beats: float,
+        als_file_path: Optional[Path],
+    ) -> None:
+        """Place the countdown file matching song 1's key at the start, on its own Ext. Out track."""
+        if als_file_path is None or not plan_songs:
+            return
+        folder = Path(self.config.countdown_folder).expanduser() if self.config.countdown_folder else None
+        first_song = plan_songs[0]
+        countdown_path = find_countdown_file(folder, first_song.key_name)
+        if countdown_path is None:
+            logger.warning(f"No countdown file found for key '{first_song.key_name}' in {folder}")
+            return
+
+        tracks = liveset.find('Tracks')
+        if tracks is None:
+            return
+
+        bpm = self._resolve_song_bpm(first_song)
+        stem = AudioStem(
+            path=countdown_path,
+            filename=countdown_path.name,
+            stem_type='countdown',
+            song_title='Countdown',
+        )
+        _, _, duration_seconds = self._get_wav_metadata(countdown_path)
+        if bpm and duration_seconds * bpm / 60.0 > buffer_beats:
+            logger.warning(f"Countdown '{countdown_path.name}' is longer than the {buffer_beats:g}-beat buffer")
+
+        track = self._create_audio_track(liveset, tracks, 'Countdown', 'countdown', send_indexes=[], insert_index=0)
+        if track is None:
+            return
+        self._reset_track_sends(track)
+        self._set_audio_output_routing(track, 'AudioOut/External/S0', 'Ext. Out', '1/2')
+        self._add_audio_clip_to_track(track, stem, 0.0, bpm, als_file_path)
+        self._add_locator(liveset, 'Countdown', 0.0)
+        logger.info(f"Added countdown '{countdown_path.name}' for key {first_song.key_name}")
+
+    def _add_midi_cue_track(self, liveset: ET.Element, plan_songs: List) -> None:
+        """Send a sequential bridge note two bars after each song locator."""
+        if len(plan_songs) > 78:
+            raise ValueError("MIDI CUES supports at most 78 songs (notes 50 through 127).")
+
+        tracks = liveset.find('Tracks')
+        base_track = next((t for t in (tracks.findall('MidiTrack') if tracks is not None else [])
+                           if self._get_track_name(t) == 'LOOP COMS'), None)
+        if base_track is None:
+            raise ValueError("LOOP COMS track not found; cannot create MIDI CUES track.")
+        base_clip = base_track.find('.//ArrangerAutomation/Events/MidiClip')
+        if base_clip is None:
+            raise ValueError("LOOP COMS has no template MIDI clip; cannot create MIDI CUES track.")
+
+        locators_map = self._get_locators_map(liveset)
+
+        cues: List[tuple[str, float, int, float]] = []
+        for song_idx, song in enumerate(plan_songs):
+            beat = locators_map.get(self._song_marker_key(song_idx, song))
+            if beat is None:
+                raise ValueError(f"Song {song_idx + 1} has no locator; cannot create its MIDI cue.")
+            meter = song.arrangement.meter if song.arrangement else None
+            # Ableton arrangement times are in quarter notes: one 6/8 bar is 3 quarters.
+            beat_length = 0.5 if self._is_six_eight_meter(meter) else 1.0
+            bar_length = 6 * beat_length if self._is_six_eight_meter(meter) else 4.0
+            cues.append((f'Song {song_idx + 1}', beat + 2 * bar_length, 50 + song_idx, beat_length))
+
+        new_track = copy.deepcopy(base_track)
+        new_id = self._next_available_id(liveset)
+        new_track.set('Id', str(new_id))
+        self._remap_audio_track_internal_ids(new_track, new_id + 1)
+        self._set_track_name(new_track, 'MIDI CUES')
+        routing = new_track.find('.//MidiOutputRouting')
+        if routing is None or any(routing.find(tag) is None for tag in ('Target', 'UpperDisplayString', 'LowerDisplayString')):
+            raise ValueError("LOOP COMS has incomplete MIDI output routing; cannot create MIDI CUES track.")
+        routing.find('Target').set('Value', 'MidiOut/External.Dev:Network (SMC MIDI NETWORK BRIDGE)/10')
+        routing.find('UpperDisplayString').set('Value', 'Network (SMC MIDI NETWORK BRIDGE)')
+        routing.find('LowerDisplayString').set('Value', 'Ch. 11')
+
+        events = new_track.find('.//ArrangerAutomation/Events')
+        if events is None:
+            raise ValueError("MIDI CUES track has no arrangement events.")
+        for existing in list(events):
+            events.remove(existing)
+
+        for clip_id, (name, beat, note, duration) in enumerate(sorted(cues, key=lambda c: c[1]), start=1):
+            clip = self._create_midi_clip_from_template(base_clip, name, beat, duration, clip_id)
+            if clip is None:
+                raise ValueError(f"Cannot create MIDI cue for {name}.")
+            clip.find('Loop/LoopOn').set('Value', 'false')
+            key_tracks = clip.find('Notes/KeyTracks')
+            for extra in key_tracks.findall('KeyTrack')[1:]:
+                key_tracks.remove(extra)
+            key_track = key_tracks.find('KeyTrack')
+            key_track.find('MidiKey').set('Value', str(note))
+            note_events = key_track.find('Notes')
+            for extra in note_events.findall('MidiNoteEvent')[1:]:
+                note_events.remove(extra)
+            note_event = note_events.find('MidiNoteEvent')
+            note_event.set('Time', '0')
+            note_event.set('Duration', self._format_beat_value(duration))
+            note_event.set('Velocity', '127')
+            note_event.set('OffVelocity', '0')
+            events.append(clip)
+
+        tracks.insert(list(tracks).index(base_track) + 1, new_track)
+        self._update_next_pointee_id(liveset)
+        logger.info(f"Added MIDI CUES track with {len(cues)} cues on Network (SMC MIDI NETWORK BRIDGE) channel 11")
 
     def _prepare_output_buses(self, liveset: ET.Element) -> None:
         """Rebuild return buses from config so generation does not depend on template returns."""
@@ -904,7 +1297,7 @@ class AbletonService:
             return
 
         guide_track_idx = self._find_track_by_name(tracks, "Guide")
-        midi_track_idx = self._create_arrangement_track(tracks)
+        midi_track_idx = self._create_arrangement_track(tracks, liveset)
         shared_guide_audio_track = None
 
         if guide_track_idx is None:
@@ -1017,7 +1410,9 @@ class AbletonService:
 
             if midi_track_idx is not None and song.arrangement and song.arrangement.sequence:
                 logger.info(f"Adding MIDI clips for '{song.title}' with {len(song.arrangement.sequence)} sections")
-                self._add_midi_clips_for_song(tracks, midi_track_idx, song, song_start_beat, primary_guide_wav, bpm)
+                # The finisher replaces these markers when it has read the guide, so skip the slow transcription.
+                marker_guide = None if song_idx in self.guides_already_read else primary_guide_wav
+                self._add_midi_clips_for_song(tracks, midi_track_idx, song, song_start_beat, marker_guide, bpm)
 
     def _add_tempo_mapping(self, liveset: ET.Element, plan_songs: List) -> None:
         """Add tempo automation events for each song based on their BPM values."""
@@ -1176,15 +1571,15 @@ class AbletonService:
             for event in list(events.findall('EnumEvent')):
                 events.remove(event)
 
-            initial_meter = plan_songs[0].arrangement.meter if plan_songs and plan_songs[0].arrangement else None
+            # The countdown buffer is always 4/4; every song, including song 1, gets its own meter event.
             initial_event = ET.Element('EnumEvent')
             initial_event.set('Id', '0')
             initial_event.set('Time', '-63072000')
-            initial_event.set('Value', self._time_signature_value_for_meter(initial_meter))
+            initial_event.set('Value', self.TIME_SIGNATURE_FOUR_FOUR_VALUE)
             events.append(initial_event)
 
             event_id = 1
-            for song_idx in range(1, len(plan_songs)):
+            for song_idx in range(0, len(plan_songs)):
                 song = plan_songs[song_idx]
                 marker_key = self._song_marker_key(song_idx, song)
                 song_start_beat = locators_map.get(marker_key)
@@ -2642,7 +3037,8 @@ class AbletonService:
         next_id = start_id
 
         for elem in track.iter():
-            if elem is track or elem.tag not in remap_tags:
+            # A MIDI track's ControllerTargets.0-130 share the same id space; Live 'repairs' sets that repeat them.
+            if elem is track or not (elem.tag in remap_tags or elem.tag.startswith('ControllerTargets.')):
                 continue
 
             old_id = elem.get('Id')
@@ -2677,7 +3073,7 @@ class AbletonService:
 
         max_pointee_id = 0
         for elem in liveset.iter():
-            if elem.tag not in remap_tags:
+            if not (elem.tag in remap_tags or elem.tag.startswith('ControllerTargets.')):
                 continue
 
             elem_id = elem.get('Id')
@@ -2754,6 +3150,8 @@ class AbletonService:
             duration_seconds = frame_count / sample_rate if sample_rate else 0.0
             return frame_count, sample_rate, duration_seconds
         except wave.Error:
+            if shutil.which('ffprobe') is None:
+                return self._get_afinfo_metadata(wav_path)
             probe = subprocess.run(
                 [
                     'ffprobe',
@@ -4300,7 +4698,7 @@ class AbletonService:
         events.append(clip)
         logger.info(f"Added guide wav clip '{guide_wav.filename}' at beat {beat_position} to track '{track.find('Name/EffectiveName').get('Value', '')}'")
 
-    def _create_arrangement_track(self, tracks: ET.Element) -> Optional[int]:
+    def _create_arrangement_track(self, tracks: ET.Element, liveset: Optional[ET.Element] = None) -> Optional[int]:
         """Create a brand new MIDI track at the top for generated marker clips.
         
         Returns the index of the new track (0), or None if creation failed.
@@ -4336,6 +4734,8 @@ class AbletonService:
         
         # Assign a new unique ID
         new_track.set('Id', str(max_id + 100))
+        if liveset is not None:
+            self._remap_audio_track_internal_ids(new_track, max(self._next_available_id(liveset), max_id + 101))
         
         # Label the generated row explicitly so it does not inherit the template track name.
         self._set_track_name(new_track, 'Markers')
@@ -4500,6 +4900,16 @@ class AbletonService:
             send_indexes=self._special_bus_send_indexes('guide'),
         )
 
+    def _clear_solo_mapping(self, track: ET.Element) -> None:
+        """Drop the solo key/MIDI mapping cloned from PADS; only PADS and MIDI CLICK should have one."""
+        head = track.find('DeviceChain/Mixer/HeadKeyMidi')
+        if head is None:
+            return
+        for tag, value in (('PersistentKeyString', ''), ('IsNote', 'false'), ('Channel', '-1'), ('NoteOrController', '-1')):
+            child = head.find(tag)
+            if child is not None:
+                child.set('Value', value)
+
     def _create_group_track(
         self,
         liveset: ET.Element,
@@ -4533,6 +4943,7 @@ class AbletonService:
             self._set_track_name(new_track, track_name)
             self._set_track_color(new_track, track_color)
             self._set_track_volume(new_track, 1.0)
+            self._clear_solo_mapping(new_track)
             self._configure_generated_group_track(new_track, parent_group_id, stem_type, send_indexes)
 
             for selected_elem in new_track.iter('IsContentSelectedInDocument'):
